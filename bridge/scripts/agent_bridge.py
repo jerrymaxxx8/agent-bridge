@@ -456,6 +456,63 @@ def git_delta(before, after):
 # ----------------------------------------------------------------------- parsers
 
 
+def _normalize_codex_usage(u):
+    if not isinstance(u, dict):
+        return None
+    return {
+        "input_tokens": int(u.get("input_tokens") or 0),
+        "cached_input_tokens": int(u.get("cached_input_tokens") or 0),
+        "output_tokens": int(u.get("output_tokens") or 0),
+        "reasoning_output_tokens": int(u.get("reasoning_output_tokens") or 0),
+    }
+
+
+def _parse_codex_usage_raw(rec):
+    raw = (rec or {}).get("usage_raw")
+    if isinstance(raw, dict) and "input_tokens" in raw and "output_tokens" in raw:
+        return _normalize_codex_usage(raw)
+    m = re.match(
+        r"in (\d+) \(cached (\d+)\) / out (\d+) \(reasoning (\d+)\)",
+        str((rec or {}).get("usage") or ""),
+    )
+    if m:
+        return {
+            "input_tokens": int(m.group(1)),
+            "cached_input_tokens": int(m.group(2)),
+            "output_tokens": int(m.group(3)),
+            "reasoning_output_tokens": int(m.group(4)),
+        }
+    return None
+
+
+def format_codex_usage(cur, prev=None):
+    if not cur:
+        return None
+    total = (
+        f"in {cur['input_tokens']} (cached {cur['cached_input_tokens']})"
+        f" / out {cur['output_tokens']} (reasoning {cur['reasoning_output_tokens']})"
+    )
+    if prev:
+        delta = {k: cur[k] - prev[k] for k in cur}
+        if all(v >= 0 for v in delta.values()):
+            return (
+                f"in {delta['input_tokens']} (cached {delta['cached_input_tokens']})"
+                f" / out {delta['output_tokens']} (reasoning {delta['reasoning_output_tokens']})"
+                f"  [session total: in {cur['input_tokens']} / out {cur['output_tokens']}]"
+            )
+    return total
+
+
+def find_prev_codex_usage(session_id):
+    for d in iter_run_dirs():
+        rec = read_json(d / "result.json")
+        if rec and rec.get("agent") == "codex" and rec.get("session_id") == session_id:
+            raw = _parse_codex_usage_raw(rec)
+            if raw:
+                return raw
+    return None
+
+
 class CodexParser:
     """Parses `codex exec --json` JSONL events."""
 
@@ -522,14 +579,8 @@ class CodexParser:
             response = self.messages[-1].strip()
         ok = self.turn_completed and not self.turn_failed and exit_code == 0
         error = self.turn_failed or ("; ".join(self.errors[-3:]) if self.errors else None)
-        usage = None
-        if self.usage:
-            u = self.usage
-            usage = (
-                f"in {u.get('input_tokens', 0)} (cached {u.get('cached_input_tokens', 0)})"
-                f" / out {u.get('output_tokens', 0)}"
-                f" (reasoning {u.get('reasoning_output_tokens', 0)})"
-            )
+        usage_raw = _normalize_codex_usage(self.usage)
+        usage = format_codex_usage(usage_raw)
         return {
             "status": "success" if ok else "error",
             "session_id": self.session_id,
@@ -540,6 +591,7 @@ class CodexParser:
             "denied": [],
             "tool_calls": self.tool_calls,
             "usage": usage,
+            "usage_raw": usage_raw,
             "activity": self.activity[-ACTIVITY_KEEP:],
         }
 
@@ -1106,6 +1158,7 @@ def cmd_run(args):
     timeout = args.timeout if args.timeout is not None else int(cfg.get("default_timeout") or 0)
     _, max_bytes, preview_bytes = resolve_print_limits(cfg, args.max_print)
     parent_cli, parent_session_id = caller_parent_session()
+    prev_codex_usage = find_prev_codex_usage(args.resume) if (agent == "codex" and args.resume) else None
 
     task = read_prompt(args)
     prompt = task if args.write else READ_ONLY_PREAMBLE + task
@@ -1296,6 +1349,8 @@ def cmd_run(args):
             timer.cancel()
 
     summary = parser.summary(exit_code, run_dir)
+    if agent == "codex" and prev_codex_usage and summary.get("usage_raw"):
+        summary["usage"] = format_codex_usage(summary["usage_raw"], prev_codex_usage)
     if stop_state["reason"] == "recovered":
         summary["status"] = "recovered"
         summary["response"] = recovered["final_response"]
